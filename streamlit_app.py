@@ -45,12 +45,6 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Auto-refresh: Streamlit Cloud-friendly "fast rerun" fragment (works even without manually clicking anything)
-try:
-    st_config.set_option("server.enableXsrfProtection", True)
-except Exception:
-    pass
-
 # ----------------------------------------------------------------------------
 # Constants / helpers
 # ----------------------------------------------------------------------------
@@ -75,7 +69,6 @@ try:
 except NameError:
     APP_DIR = Path.cwd()
 
-# In VS Code this is the .streamlit folder next to the script; on Streamlit Cloud it is /tmp
 DATA_DIR = APP_DIR / ".ytdl-data" if not APP_DIR.as_posix().startswith("/mount") else Path(tempfile.gettempdir()) / "ytdl-data"
 try:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -112,7 +105,7 @@ def human_size(n) -> str:
     for unit in ("KB", "MB", "GB", "TB"):
         n /= 1024.0
         if n < 1024 or unit == "TB":
-            return f"{n:.2f} {unit}" if n >= 10 else f"{n:.2f} {unit}"
+            return f"{n:.2f} {unit}"
     return f"{n:.2f} TB"
 
 
@@ -126,7 +119,7 @@ def human_speed(n) -> str:
     for unit in ("KB/s", "MB/s", "GB/s"):
         n /= 1024.0
         if n < 1024 or unit == "GB/s":
-            return f"{n:.2f} {unit}" if n >= 10 else f"{n:.2f} {unit}"
+            return f"{n:.2f} {unit}"
     return f"{n:.2f} GB/s"
 
 
@@ -140,17 +133,14 @@ def sanitize_filename(name: str) -> str:
 
 
 def find_binary(*names: str) -> str | None:
-    # 1) YTDL_FFMPEG env var
     env = os.environ.get("YTDL_FFMPEG")
     if env and os.path.isfile(env):
         return env
-    # 2) bundled folders next to this script
     for sub in ("bin", "ffmpeg", "ffmpeg/bin"):
         for nm in names:
             p = APP_DIR / sub / (nm + (".exe" if os.name == "nt" else ""))
             if p.is_file():
                 return str(p)
-    # 3) PATH
     for nm in names:
         p = shutil.which(nm)
         if p:
@@ -319,24 +309,19 @@ class SegmentedDownload:
         self._bytes_total = 0
         self._bytes_done = 0
         self._last_flush = 0.0
-        self._active_workers = 0
-        self._last_tick = _now()
 
-    # public control
     def cancel(self):
         self._cancel.set()
 
     def pause(self):
         self._pause.set()
 
-    # setup
     def _prepare(self):
         self._bytes_total = sum(p.size for p in self.parts)
         self._bytes_done = 0
         for part in self.parts:
             if not part.segments:
                 part.reset_segments(self.connections, self.seg_size)
-            # make sure part file exists with the right size (preallocate, keeps resume data)
             pp = part.part_path
             if not pp.exists():
                 fd = os.open(pp, O_RDWR_B | O_CREAT_B, 0o666)
@@ -358,7 +343,6 @@ class SegmentedDownload:
             part.error = None
             self._bytes_done += part.done_bytes()
 
-    # worker pool
     def run(self) -> bool:
         self._prepare()
         pending = [p for p in self.parts if not p.completed]
@@ -373,7 +357,6 @@ class SegmentedDownload:
             t.join()
         if self._error:
             return False
-        # verify + finalise each part
         for part in self.parts:
             if part.completed:
                 continue
@@ -417,7 +400,6 @@ class SegmentedDownload:
 
     def _next_segment(self):
         with self._lock:
-            # prefer the part with fewest remaining bytes
             best = None
             for part in self.parts:
                 if part.completed or part.error:
@@ -463,7 +445,6 @@ class SegmentedDownload:
                 time.sleep(min(8.0, 0.5 * (2 ** (attempt - 1))))
 
     def _stream(self, conn, resp, part: FilePart, seg: Segment):
-        # open the part file in binary append-less random mode
         fd = os.open(part.part_path, O_RDWR_B)
         try:
             os.lseek(fd, seg.start, os.SEEK_SET)
@@ -487,7 +468,7 @@ class SegmentedDownload:
                     while written < len(view):
                         written += os.write(fd, view[written:])
                     pending.clear()
-                    self._add_bytes(len(view) if written == len(view) else written)
+                    self._add_bytes(written)
             if pending:
                 os.lseek(fd, seg.start + (seg.length - remaining) - len(pending), os.SEEK_SET)
                 view = memoryview(pending)
@@ -667,7 +648,6 @@ def resolve_info(url: str, force: bool = False) -> dict:
         "webpage_url": norm,
     }
     _INFO_CACHE[vid] = info
-    # cache to disk (best effort)
     try:
         import json
         (CACHE_DIR / f"{vid}.json").write_text(json.dumps(info), encoding="utf-8")
@@ -695,7 +675,6 @@ def build_plan(url: str, height: int | None, audio_only: bool = False, prefer_vp
     p = _pick_progressive_for_height(fmts, vid_height or 720)
     if p:
         return {"kind": "progressive", "video": p, "audio": None, "info": raw}
-    # fallback: merge even without ffmpeg -> error handled later
     v = _pick_video_for_height(fmts, vid_height, prefer_vp9)
     a = _pick_audio(fmts)
     if v and a:
@@ -744,7 +723,7 @@ class Job:
         self.thumbnail = thumbnail or ""
         self.duration = duration or 0
         self.height = height
-        self.kind = kind  # video | audio
+        self.kind = kind
         self.audio_abr = audio_abr
         self.status = "queued"
         self.error = None
@@ -763,14 +742,13 @@ class Job:
         self.started = None
         self.finished = None
         self.label = ("Audio " + str(audio_abr) + "kbps") if kind == "audio" else (f"{height}p" if height else "Best")
-        self.parts: list[dict] = []  # serialized FilePart dicts (for resume)
+        self.parts: list[dict] = []
         self._dl: SegmentedDownload | None = None
         self._file_parts: list[FilePart] = []
         self._samples = deque()
         self._cancel_evt = threading.Event()
         self._lock = threading.Lock()
 
-    # runtime refresh
     def _refresh(self):
         dl = self._dl
         if not dl:
@@ -894,7 +872,6 @@ class Manager:
         import hashlib
         parts: list[FilePart] = []
         settings = _load_settings()
-        conns = int(settings.get("connections", CONNECTIONS))
         headers = {"Referer": "https://www.youtube.com/"}
         items = []
         if plan["kind"] in ("merge", "progressive"):
@@ -908,7 +885,6 @@ class Manager:
             if not url:
                 continue
             key = hashlib.sha1((url.split("&")[0] + job.id).encode()).hexdigest()[:10]
-            # stable key: use job id + format id so resume finds same temp file
             key = hashlib.sha1(f"{job.id}:{fmt.get('format_id')}".encode()).hexdigest()[:10]
             path = TMP_DIR / (key + ext)
             size = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
@@ -954,7 +930,6 @@ class Manager:
             can_resume = bool(resume and job.parts and any(p.get("segments") for p in job.parts))
             if can_resume:
                 parts = [FilePart.from_dict(p) for p in job.parts]
-                # url/exists check happens during download attempt
             else:
                 parts = self._parts_from_plan(job, plan)
 
@@ -990,7 +965,6 @@ class Manager:
             job.done = job.size
             job.progress = 1.0
 
-            # finalise
             job.status = "merging"
             job.phase = "Merging audio + video"
             self.save()
@@ -1006,7 +980,6 @@ class Manager:
             job.finished = _now()
             job._dl = None
             job.parts = []
-            # cleanup temp
             for p in parts:
                 for f in (p.path, p.part_path):
                     try:
@@ -1038,7 +1011,6 @@ class Manager:
 
     def _finalise(self, job: Job, parts: list[FilePart], plan: dict, out_dir: Path, settings: dict) -> Path:
         base = sanitize_filename(job.title or job.video_id or "video")
-        # determine destination name and move parts into a fresh temp folder for merge
         if plan["kind"] == "audio":
             apath = parts[-1].path
             ext = apath.suffix.lstrip(".") or "m4a"
@@ -1080,7 +1052,6 @@ class Manager:
                 pass
             return result
         err1 = (proc.stderr or "").strip()[:300]
-        # mkv fallback
         tmp_out2 = merged_dir / "merged.mkv"
         cmd2 = [ff, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(vpath), "-i", str(apath), "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(tmp_out2)]
         proc2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=1800)
@@ -1204,7 +1175,7 @@ CSS = """
   .job .err { color:#c81b12; font-size:12px; margin-top:4px; word-break:break-word; }
   .pill { display:inline-block; padding:1px 8px; border-radius:999px; background:#f1f2f4; color:#444; font-size:11px; font-weight:700; }
   .pill.done { background:#e7f5ec; color:#1a7f37; } .pill.error { background:#fdeceb; color:#c81b12; }
-  .pill.downloading, .pill.merging, .pill.extracting, .pill.queued { background:#fff1f0; color:#c81b12; }
+  .pill.downloading, .pill.merging, .pill.extracting { background:#fff1f0; color:#c81b12; }
   .hint { color:var(--muted); font-size:12.5px; }
   .k { font-size:15px; font-weight:700; }
   .small { font-size:11.5px; color:var(--muted); }
@@ -1362,7 +1333,6 @@ def main():
     st.markdown(CSS, unsafe_allow_html=True)
     _hero()
 
-    # URL form
     with st.form("url_form", clear_on_submit=False, border=False):
         c1, c2 = st.columns([6.4, 1.2], vertical_alignment="bottom")
         with c1:
@@ -1414,7 +1384,6 @@ def main():
                 + ('FFmpeg is ready — up to 4K.' if ff else 'FFmpeg was not found, so pick 720p or lower (single file with sound) or install ffmpeg for 1080p/4K.')
                 + "</div>", unsafe_allow_html=True)
 
-    # Sidebar settings
     with st.sidebar:
         st.markdown("### Settings")
         s = _load_settings()
@@ -1429,7 +1398,6 @@ def main():
         ff = ffmpeg_path()
         st.caption("FFmpeg: " + (ff if ff else "not found (720p max)"))
 
-    # Jobs
     jobs = get_manager().list_jobs()
     any_active = any(_job_is_active(j) for j in jobs)
     hdr = st.columns([6, 1.3, 1.1], vertical_alignment="center")
@@ -1454,5 +1422,5 @@ def main():
     st.markdown('<div class="small" style="margin-top:18px;text-align:center">Single-file Streamlit app · multi-connection downloader</div>', unsafe_allow_html=True)
 
 
-if __name__ == "__main__":
+if __name__ == "__&#8203;main__":
     main()
