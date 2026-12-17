@@ -1446,7 +1446,7 @@ def main():
                 st.toast("Folder: " + (_load_settings().get("download_dir") or DEFAULT_DOWNLOAD_DIR))
     with hdr[2]:
         if any(not _job_is_active(j) for j in jobs) and st.button("Clear done", use_container_width=True, key="clear_done"):
-            get_manager().clear_finished()S
+            get_manager().clear_finished()
             st.rerun()
     _render_jobs(jobs)
 
