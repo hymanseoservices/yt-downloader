@@ -909,7 +909,9 @@ class Manager:
         parts: list[FilePart] = []
         settings = _load_settings()
         conns = int(settings.get("connections", CONNECTIONS))
-        headers = {"Referer": "https://www.youtube.com/"}
+        # Use yt-dlp's own http_headers (incl. cookies/user-agent) so YouTube treats
+        # our range requests as part of the same extraction session.
+        base_headers = {"Referer": "https://www.youtube.com/"}
         items = []
         if plan["kind"] in ("merge", "progressive"):
             items.append((plan["video"], ".mp4" if plan["video"].get("ext") != "webm" else ".webm"))
@@ -921,6 +923,9 @@ class Manager:
             url = fmt.get("url")
             if not url:
                 continue
+            headers = dict(base_headers)
+            if fmt.get("http_headers"):
+                headers.update(fmt["http_headers"])
             key = hashlib.sha1((url.split("&")[0] + job.id).encode()).hexdigest()[:10]
             # stable key: use job id + format id so resume finds same temp file
             key = hashlib.sha1(f"{job.id}:{fmt.get('format_id')}".encode()).hexdigest()[:10]
