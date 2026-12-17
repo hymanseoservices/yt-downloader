@@ -193,19 +193,33 @@ def _make_conn(url: str, headers: dict | None = None):
     return conn, path
 
 
-def _open_range(url: str, start: int, end: int, headers: dict | None = None):
-    conn, path = _make_conn(url, headers)
-    h = dict(BROWSER_HEADERS)
-    if headers:
-        h.update(headers)
-    h["Range"] = f"bytes={start}-{end}"
-    h["Connection"] = "close"
-    conn.request("GET", path, headers=h)
-    resp = conn.getresponse()
-    if resp.status not in (200, 206):
-        conn.close()
-        raise IOError(f"HTTP {resp.status} {resp.reason}")
-    return conn, resp, path
+def _open_range(url: str, start: int, end: int, headers: dict | None = None, max_redirects: int = 5):
+    u = url
+    for _ in range(max_redirects):
+        conn, path = _make_conn(u, headers)
+        h = dict(BROWSER_HEADERS)
+        if headers:
+            h.update(headers)
+        h["Range"] = f"bytes={start}-{end}"
+        h["Connection"] = "close"
+        conn.request("GET", path, headers=h)
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.getheader("Location") or resp.getheader("location")
+            try:
+                resp.read1(1024)
+            except Exception:
+                pass
+            conn.close()
+            if not loc:
+                raise IOError(f"HTTP {resp.status} redirect without Location")
+            u = urllib.parse.urljoin(u, loc)
+            continue
+        if resp.status not in (200, 206):
+            conn.close()
+            raise IOError(f"HTTP {resp.status} {resp.reason}")
+        return conn, resp, u
+    raise IOError("Too many redirects")
 
 
 def _parse_content_range(value: str | None):
