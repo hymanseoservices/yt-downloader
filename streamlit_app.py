@@ -998,10 +998,23 @@ class Manager:
                 self.save()
                 return
             if not ok:
-                job.status = "error"
-                job.error = dl.error or "Download failed"
-                job.phase = "Failed"
+                # Cloud / some networks block our parallel Range requests (403).
+                # Fallback to yt-dlp's native downloader which handles cookies,
+                # player JS and anti-bot better. Slower but more reliable.
+                job.phase = "Fallback to yt-dlp downloader"
+                self.save()
+                self._ytdlp_download_parts(job, parts)
+                # after fallback, verify sizes
+                for p in parts:
+                    if not p.path.exists() or os.path.getsize(p.path) < 1024:
+                        raise RuntimeError(f"yt-dlp fallback failed for {p.path.name}")
+                    p.completed = True
+            job._refresh()
+            if job._cancel_evt.is_set() or (dl.error and "cancelled" in str(dl.error).lower()):
+                job.status = "cancelled"
+                job.phase = "Cancelled - press Resume to continue"
                 job.speed = 0.0
+                job.error = None
                 self.save()
                 return
 
@@ -1045,8 +1058,73 @@ class Manager:
                     job._dl = None
             self.save()
 
-    def _unique_path(self, out_dir: Path, base: str, ext: str) -> Path:
-        p = out_dir / f"{base}.{ext}"
+    def _ytdlp_download_parts(self, job: Job, parts: list[FilePart]):
+        """Fallback downloader using yt-dlp's own networking (better against YouTube blocks)."""
+        import yt_dlp
+
+        def _progress_hook(d):
+            if d.get("status") == "downloading":
+                try:
+                    downloaded = d.get("downloaded_bytes") or 0
+                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 1
+                    job.done = min(downloaded, total)
+                    job.size = total
+                    job.progress = min(1.0, max(0.0, downloaded / total))
+                    speed = d.get("speed") or 0
+                    job.speed = speed if speed else 0.0
+                    eta = d.get("eta")
+                    job.eta = int(eta) if eta else None
+                    job.phase = f"yt-dlp fallback · {human_size(downloaded)} / {human_size(total)}"
+                    self.save()
+                except Exception:
+                    pass
+
+        for part in parts:
+            if part.completed and part.path.exists() and os.path.getsize(part.path) == part.size:
+                continue
+            outtmpl = str(part.path) + ".ytdlfallback"
+            ydl_opts = {
+                "outtmpl": outtmpl,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "nocheckcertificate": True,
+                "socket_timeout": 60,
+                "progress_hooks": [_progress_hook],
+                "retries": 10,
+                "fragment_retries": 10,
+                "continuedl": True,
+                "noprogress": True,
+            }
+            # If we know the format id and the video id, prefer that; otherwise pass the direct url.
+            url_to_dl = part.url
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([url_to_dl])
+            except Exception as e:  # noqa: BLE001
+                # Try one more time without continue
+                ydl_opts["continuedl"] = False
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([url_to_dl])
+                except Exception:
+                    raise RuntimeError(f"yt-dlp fallback failed: {e}")
+            fallback = Path(outtmpl)
+            if fallback.exists():
+                if part.path.exists():
+                    part.path.unlink()
+                os.replace(fallback, part.path)
+            if part.part_path.exists():
+                try:
+                    part.part_path.unlink()
+                except OSError:
+                    pass
+            try:
+                part.size = os.path.getsize(part.path)
+            except OSError:
+                pass
+
+
         if not p.exists():
             return p
         for i in range(1, 200):
