@@ -1,3 +1,0 @@
-streamlit>=1.36
-yt-dlp>=2026.1.1
-requests>=2.31
